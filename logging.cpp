@@ -1,4 +1,3 @@
-
 #include "logging.h"
 #include <ctime>
 #include <stdexcept>
@@ -43,6 +42,35 @@ void Logger::connectedFrom(int peerId) {
     log("Peer " + to_string(peerId_) +
         " is connected from Peer " + to_string(peerId) + ".");
 }
+//log when current peer updates its list of preferred neighbors
+void Logger::preferredNeighborsChanged(const vector<int>& neighborIds) {
+    string listStr;
+    for (size_t i = 0; i < neighborIds.size(); ++i) {
+        if (i > 0) {
+            listStr += ","; //separate neighbor IDs with commas
+        }
+        listStr += to_string(neighborIds[i]);
+    }
+    log("Peer " + to_string(peerId_) +
+        " has the preferred neighbors " + listStr + ".");
+}
+//log when current peer changes its optimistically unchoked neighbor
+void Logger::optimisticUnchokedChanged(int neighborId) {
+    log("Peer " + to_string(peerId_) +
+        " has the optimistically unchoked neighbor " +
+        to_string(neighborId) + ".");
+}
+//log when current peer is choked by another peer
+void Logger::chokedBy(int peerId) {
+    log("Peer " + to_string(peerId_) +
+        " is choked by " + to_string(peerId) + ".");
+}
+//log when current peer is unchoked by another peer
+void Logger::unchokedBy(int peerId) {
+    log("Peer " + to_string(peerId_) +
+        " is unchoked by " + to_string(peerId) + ".");
+}
+
 //record when a Have message is received from a peer, indicating that the peer has a specific piece of the file.
 void Logger::receivedHave(int peerId, int pieceIndex) {
     log("Peer " + to_string(peerId_) +
@@ -50,6 +78,19 @@ void Logger::receivedHave(int peerId, int pieceIndex) {
         to_string(peerId) + " for the piece " +
         to_string(pieceIndex) + ".");
 }
+//record when an interested message is received from a peer
+void Logger::receivedInterested(int peerId) {
+    log("Peer " + to_string(peerId_) +
+        " received the 'interested' message from " +
+        to_string(peerId) + ".");
+}
+//record when a not interested message is received from a peer
+void Logger::receivedNotInterested(int peerId) {
+    log("Peer " + to_string(peerId_) +
+        " received the 'not interested' message from " +
+        to_string(peerId) + ".");
+}
+
 //record when current peer successfully downloads file
 void Logger::downloadedPiece(int peerId, int pieceIndex, int pieceCount) {
     log("Peer " + to_string(peerId_) + //peerID identifies the peer that provided the piece

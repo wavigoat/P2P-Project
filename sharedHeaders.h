@@ -1,9 +1,12 @@
 #ifndef SHARED_H
 #define SHARED_H
+#include "bitfield.h"
 
+#include <atomic>
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
-#include <cstdint>
 using namespace std;
 
 // Message types as defined in Protocol Description
@@ -40,13 +43,14 @@ struct PeerInfo {
 // State maintained for each neighbor peer
 struct NeighborState {
     int peerId;
-    bool bitfieldInitialized = false;
-    vector<bool> bitfield;
-    bool peerInterestedInMe = false;
-    bool iAmChokingPeer = true;
-    bool peerChokingMe = true;
-    long bytesReceivedInterval = 0;
-    int outstandingRequestPiece = -1;
+	atomic<bool> bitfieldInitialized{false};
+	unique_ptr<Bitfield> bitfield;
+	atomic<bool> peerInterestedInMe{false};
+	atomic<bool> iAmChokingPeer{true};
+	atomic<bool> peerChokingMe{true};
+	atomic<long> bytesReceivedInterval{0};
+	int outstandingRequestPiece = -1;
+	NeighborState(int id, int numPieces)
+		: peerId(id), bitfield(make_unique<Bitfield>(numPieces, false)) {}
 };
-
 #endif
