@@ -4,6 +4,10 @@
 #include <vector>
 #include "sharedHeaders.h"
 #include <fstream>
+#include <filesystem>
+#include <string>
+#include <mutex>
+#include <cstdint>
 
 class FileManager {
 private:
@@ -15,6 +19,8 @@ private:
 	std::filesystem::path filePath;
 	std::fstream file;
 
+	std::mutex fileMutex;
+
 public:
 	FileManager(
 		const CommonConfig& config,
@@ -23,7 +29,7 @@ public:
 	
 	std::size_t pieceLength(int index) const;
 	std::vector<std::uint8_t> readPiece(int index);
-	void writePiece(int index, std::vector<std::uint8_t> data);
+	void writePiece(int index, const std::vector<std::uint8_t>& data);
 };
 
 #endif
