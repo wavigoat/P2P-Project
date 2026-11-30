@@ -85,7 +85,7 @@ int TCP::sendAll(int sock, const void* data, size_t length){
 	const char* buffer = static_cast<const char*>(data);
 	while(totalSent < length){
 		ssize_t sentLength = send(sock, buffer + totalSent, length - totalSent, 0);
-		if(sentLength != -1){
+		if(sentLength > 0){
 			totalSent += sentLength;
 		} else if(sentLength == -1 && errno == EINTR) {
 			continue;
