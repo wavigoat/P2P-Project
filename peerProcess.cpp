@@ -29,9 +29,7 @@
 #include <condition_variable>
 
 // Toggles verbose console debug output across threads; disable for clean runs/demos.
-static constexpr bool DEBUG_LOGS = true;
-// Set to true during Stage 5 testing to manually unchoke peers without choke timers.
-static constexpr bool MANUAL_UNCHOKE_FOR_TEST = false;
+static constexpr bool DEBUG_LOGS = false;
 
 // Bundles everything owned for a single connected neighbor peer so its socket, framing connection, and protocol state stay together throughout the session.
 struct PeerSession {
@@ -44,10 +42,12 @@ struct PeerSession {
 
 /**
  Lock acquisition order to prevent deadlocks:
-1. chokingMutex - protects preferredNeighbors and optimisticNeighbor
-2. neighborsMutex - protects active sessions list and connected peer IDs
-3. requestedPiecesMutex - protects shared set of in-flight requested piece indices
-Always acquire in this exact order (chokingMutex -> neighborsMutex -> requestedPiecesMutex), never the reverse.
+1. pieceMutex - serializes piece updates/announcements and initial bitfield registration
+2. chokingMutex - protects preferredNeighbors and optimisticNeighbor
+3. neighborsMutex - protects active sessions list and connected peer IDs
+4. requestedPiecesMutex - protects shared set of in-flight requested piece indices
+Always acquire in this exact order (pieceMutex -> chokingMutex -> neighborsMutex -> requestedPiecesMutex), never the reverse.
+(Note: pieceMutex may be held during blocking sends; timer threads acquire chokingMutex before neighborsMutex.)
 */
 
 // Holds process-wide configuration, local peer resources, atomic coordination flags, and mutex-protected collections shared across worker threads.
@@ -292,7 +292,10 @@ static void runPreferredNeighborLoop(SharedPeerState& state){
 			break;
 		}
 		lock.unlock();
-		selectPreferredNeighbors(state);
+		try {
+			selectPreferredNeighbors(state);
+		} catch (...) {
+		}
 		lock.lock();
 	}
 }
@@ -307,7 +310,10 @@ static void runOptimisticNeighborLoop(SharedPeerState& state){
 			break;
 		}
 		lock.unlock();
-		selectOptimisticNeighbor(state);
+		try {
+			selectOptimisticNeighbor(state);
+		} catch (...) {
+		}
 		lock.lock();
 	}
 }
@@ -434,10 +440,6 @@ static void handleIncomingMessage(SharedPeerState& state,
 			// Neighbor wants pieces we have, mark them as interested for choking decisions.
 			state.logger.receivedInterested(remoteId);
 			neighborState.peerInterestedInMe.store(true, std::memory_order_release);
-			if (MANUAL_UNCHOKE_FOR_TEST) {
-				neighborState.iAmChokingPeer.store(false, std::memory_order_release);
-				conn.sendMessage(Message{MessageType::UNCHOKE, {}});
-			}
 			if (DEBUG_LOGS) {
 				std::cout << "[Peer " << remoteId << "] sent INTERESTED\n";
 			}
@@ -620,8 +622,14 @@ static void runReceiveLoop(SharedPeerState& state,
 			if (state.shuttingDown.load(std::memory_order_acquire)) {
 				break;
 			}
-			std::cerr << "Receive loop ended for peer " << remoteId
-			          << ": " << ex.what() << "\n";
+			const bool neighborAlreadyComplete =
+				neighborState.bitfield &&
+				neighborState.bitfieldInitialized.load(std::memory_order_acquire) &&
+				neighborState.bitfield->isComplete();
+			if (!neighborAlreadyComplete) {
+				std::cerr << "Receive loop ended for peer " << remoteId
+				          << ": " << ex.what() << "\n";
+			}
 			break;
 		}
 	}
@@ -919,6 +927,10 @@ int main(int argc, char* argv[]) {
 	while (!allPeersComplete(*state, peers.size() - 1)) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(100));
 	}
+
+	// Brief grace period so in-flight HAVE/completion messages can drain before shutdown.
+	std::this_thread::sleep_for(std::chrono::seconds(2));
+
 	{
 		std::lock_guard<std::mutex> lock(state->shutdownMutex);
 		state->shuttingDown.store(true, std::memory_order_release);
