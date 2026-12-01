@@ -22,8 +22,8 @@ logging.h/.cpp      Writes the required log events to log_peer_<id>.log.
 sharedHeaders.h     Shared types: MessageType, CommonConfig, PeerInfo,
                     NeighborState.
 Makefile            Builds the peerProcess executable.
-Common.cfg          Protocol parameters.
-PeerInfo.cfg        List of peers.
+Common.cfg          Protocol parameters (demo settings, see section 3).
+PeerInfo.cfg        List of peers (demo settings, see section 3).
 
 
 2. build
@@ -43,17 +43,20 @@ To rebuild from scratch:
 
 
 3. Configuration
+The Common.cfg and PeerInfo.cfg included here are the demo settings: a 20 MB file, a piece size of 16384 bytes, and six peers.
+
 Common.cfg (one "key value" pair per line):
 
-    NumberOfPreferredNeighbors 3
+    NumberOfPreferredNeighbors 2
     UnchokingInterval 5
     OptimisticUnchokingInterval 10
     FileName thefile
-    FileSize 2167705
+    FileSize 20971520
     PieceSize 16384
 
 UnchokingInterval and OptimisticUnchokingInterval are in seconds. The number
 of pieces is FileSize / PieceSize, rounded up (the last piece may be shorter).
+With these settings the file has 1280 pieces.
 
 PeerInfo.cfg (one peer per line):
 
@@ -62,51 +65,67 @@ PeerInfo.cfg (one peer per line):
     1001 localhost 6001 1
     1002 localhost 6002 0
     1003 localhost 6003 0
+    1004 localhost 6004 0
+    1005 localhost 6005 0
+    1006 localhost 6006 0
 
-Peers must be started in the order they appear in this file. Each peer
-connects out to every peer listed before it and accepts connections from
+Peer 1001 starts with the complete file and the other five start with
+nothing. Peers must be started in the order they appear in this file. Each
+peer connects out to every peer listed before it and accepts connections from
 every peer listed after it.
 
 
 4. Running
 Each peer keeps its files in a folder named peer_<peerID> in the working
 directory, and writes its log to log_peer_<peerID>.log in the working
-directory.
+directory. Logs are appended to, so delete old logs before a fresh run.
 
-Before the first run:
+Before the first run (from the project directory):
 
   a) Create the folder for each peer:
 
-         mkdir peer_1001 peer_1002 peer_1003
+         mkdir peer_1001 peer_1002 peer_1003 peer_1004 peer_1005 peer_1006
 
   b) Put the complete file in the folder of each peer marked "1" in
      PeerInfo.cfg, using the name and exact size from Common.cfg. For
      testing, a random file of the right size works:
 
-         head -c 2167705 /dev/urandom > peer_1001/thefile
+         head -c 20971520 /dev/urandom > peer_1001/thefile
 
      A peer marked "0" starts with no file. Its file is created at full size
      and filled in as pieces arrive.
 
-Then start the peers in PeerInfo.cfg order, one per terminal (or in one
-terminal with background jobs):
+  c) Remove logs from earlier runs:
+
+         rm -f log_peer_*.log
+
+Then start the peers in PeerInfo.cfg order, one per terminal:
 
     ./peerProcess 1001
     ./peerProcess 1002
     ./peerProcess 1003
+    ./peerProcess 1004
+    ./peerProcess 1005
+    ./peerProcess 1006
 
-Example from a single terminal:
+Or start all six from a single terminal:
 
-    ./peerProcess 1001 &
-    sleep 1
-    ./peerProcess 1002 &
-    sleep 1
-    ./peerProcess 1003
+    for id in 1001 1002 1003 1004 1005; do ./peerProcess $id & sleep 1; done
+    ./peerProcess 1006
     wait
 
+A peer that starts before the peers it connects to are listening keeps
+retrying, so small delays between starts are fine.
+
+Each peer exits by itself once it and every other peer have the complete
+file. On one machine the 20 MB transfer takes roughly half a minute; times
+vary.
+
 To run on several machines, put each machine's host name in PeerInfo.cfg, use
-the same Common.cfg and PeerInfo.cfg on every machine, and start the peers in
-file order. Do not use a port that other people on a shared machine may use.
+the same Common.cfg and PeerInfo.cfg on every machine, put the complete file
+in the seed peer's peer_<peerID> folder on its machine, and start the peers in
+file order. Make sure the listening ports are reachable between the machines
+and are not used by other people on a shared machine.
 
 
 5. Results
@@ -114,12 +133,14 @@ Logs:
 
     cat log_peer_1001.log
 
-Check that a downloaded file is identical to the original (no output means
-identical):
+Check that every downloaded file is identical to the original (no output from
+cmp means identical):
 
-    cmp peer_1001/thefile peer_1002/thefile
+    for id in 1002 1003 1004 1005 1006; do
+        cmp peer_1001/thefile peer_$id/thefile && echo "$id OK"
+    done
 
-Stop any leftover processes after a failed or hung run:
+If a run fails or hangs, stop any leftover processes before trying again:
 
     pkill peerProcess
 
@@ -139,3 +160,6 @@ Each log line is "[date time]: message". The events written are:
   - Peer X has downloaded the piece N from Y. Now the number of pieces it
     has is M.
   - Peer X has downloaded the complete file.
+
+The peer that starts with the file never downloads it, so its log has no
+"unchoked by", "choked by", or download lines.
