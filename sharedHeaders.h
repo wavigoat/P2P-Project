@@ -45,6 +45,7 @@ struct NeighborState {
     int peerId;
 	atomic<bool> bitfieldInitialized{false};
 	unique_ptr<Bitfield> bitfield;
+    atomic<bool> iAmInterestedInPeer{false};
 	atomic<bool> peerInterestedInMe{false};
 	atomic<bool> iAmChokingPeer{true};
 	atomic<bool> peerChokingMe{true};

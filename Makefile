@@ -8,10 +8,9 @@ DEPS = $(OBJECTS:.o=.d)
 
 .PHONY: all clean
 
+all: peerProcess
 
-all: $(OBJECTS)
-
-perProcess: $(OBJECTS)
+peerProcess: $(OBJECTS)
 	$(CXX) $(LDFLAGS) $(OBJECTS) $(LDLIBS) -o $@
 
 %.o: %.cpp

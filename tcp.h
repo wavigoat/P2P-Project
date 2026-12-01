@@ -1,3 +1,6 @@
+#ifndef TCP_H
+#define TCP_H
+
 #include <string>
 
 class TCP{
@@ -10,3 +13,5 @@ public:
 	int sendAll(int sock, const void* data, size_t length);
 	int rcvAll(int sock, void* data, size_t length);
 };
+
+#endif
