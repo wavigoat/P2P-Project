@@ -26,6 +26,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <random>
+#include <condition_variable>
 
 // Toggles verbose console debug output across threads; disable for clean runs/demos.
 static constexpr bool DEBUG_LOGS = true;
@@ -71,6 +72,9 @@ struct SharedPeerState {
 	std::mutex chokingMutex;
 	std::unordered_set<int> preferredNeighbors;
 	int optimisticNeighbor = -1;
+
+	std::mutex shutdownMutex;
+	std::condition_variable shutdownCondVar;
 
 	// Initializes all long-lived peer subsystems from parsed configuration values.
 	SharedPeerState(const CommonConfig& cfg,
@@ -252,6 +256,36 @@ static void selectOptimisticNeighbor(SharedPeerState& state){
 	if(previousOptimisticNeighbor != state.optimisticNeighbor &&
 		state.optimisticNeighbor != -1){
 		state.logger.optimisticUnchokedChanged(state.optimisticNeighbor);
+	}
+}
+
+static void runPreferredNeighborLoop(SharedPeerState& state){
+	const auto interval = std::chrono::seconds(state.config.unchokingInterval);	
+	std::unique_lock<std::mutex> lock(state.shutdownMutex);
+	while(!state.shuttingDown.load()){
+		bool shouldShutdown = state.shutdownCondVar.wait_for(lock, interval, 
+		[&state](){return state.shuttingDown.load();});
+		if(shouldShutdown){
+			break;
+		}
+		lock.unlock();
+		selectPreferredNeighbors(state);
+		lock.lock();
+	}
+}
+
+static void runOptimisticNeighborLoop(SharedPeerState& state){
+	const auto interval = std::chrono::seconds(state.config.optimisticUnchokingInterval);	
+	std::unique_lock<std::mutex> lock(state.shutdownMutex);
+	while(!state.shuttingDown.load()){
+		bool shouldShutdown = state.shutdownCondVar.wait_for(lock, interval, 
+		[&state](){return state.shuttingDown.load();});
+		if(shouldShutdown){
+			break;
+		}
+		lock.unlock();
+		selectOptimisticNeighbor(state);
+		lock.lock();
 	}
 }
 
@@ -842,7 +876,11 @@ int main(int argc, char* argv[]) {
 
 	// Temporary hold while testing handshake, bitfield exchange, and interest messages
 	std::this_thread::sleep_for(std::chrono::seconds(5));
-	state->shuttingDown.store(true, std::memory_order_release);
+	{
+		std::lock_guard<std::mutex> lock(state->shutdownMutex);
+		state->shuttingDown.store(true, std::memory_order_release);
+	}
+	state->shutdownCondVar.notify_all();
 
 	// Unblock any thread stuck in accept() before joining worker threads
 	if (listenerSocket >= 0) {
