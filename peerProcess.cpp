@@ -27,10 +27,10 @@
 #include <algorithm>
 #include <random>
 
-std::random_device rd;
-std::mt19937 generator(rd());
 // Toggles verbose console debug output across threads; disable for clean runs/demos.
 static constexpr bool DEBUG_LOGS = true;
+// Set to true during Stage 5 testing to manually unchoke peers without choke timers.
+static constexpr bool MANUAL_UNCHOKE_FOR_TEST = false;
 
 // Bundles everything owned for a single connected neighbor peer so its socket, framing connection, and protocol state stay together throughout the session.
 struct PeerSession {
@@ -43,8 +43,10 @@ struct PeerSession {
 
 /**
  Lock acquisition order to prevent deadlocks:
-1. neighborsMutex - protects active sessions list and connected peer IDs
-2. requestedPiecesMutex - protects shared set of in-flight requested piece indices
+1. chokingMutex - protects preferredNeighbors and optimisticNeighbor
+2. neighborsMutex - protects active sessions list and connected peer IDs
+3. requestedPiecesMutex - protects shared set of in-flight requested piece indices
+Always acquire in this exact order (chokingMutex -> neighborsMutex -> requestedPiecesMutex), never the reverse.
 */
 
 // Holds process-wide configuration, local peer resources, atomic coordination flags, and mutex-protected collections shared across worker threads.
@@ -54,6 +56,7 @@ struct SharedPeerState {
 	FileManager fileManager;
 	Logger logger;
 	std::atomic<bool> shuttingDown{false};
+	std::atomic<bool> fileCompletionLogged{false};
 
 	std::mutex neighborsMutex;
 	std::vector<std::unique_ptr<PeerSession>> neighbors;
@@ -138,15 +141,20 @@ static void joinAllWorkerThreads(SharedPeerState& state) {
 // Checks if choke state is equal to parameter state and if not sends a message and changes neighbor's
 // choking status.
 static void setChokingState(PeerSession& session, bool choke){
-	if(session.state->iAmChokingPeer.load() == choke){
+	const bool prevChoke = session.state->iAmChokingPeer.exchange(
+		choke, std::memory_order_acq_rel);
+	if(prevChoke == choke){
 		return;
 	}
-	if(choke){
-		session.connection->sendMessage(Message{MessageType::CHOKE, {}});
-	} else {
-		session.connection->sendMessage(Message{MessageType::UNCHOKE, {}});
+	try{
+		if(choke){
+			session.connection->sendMessage(Message{MessageType::CHOKE, {}});
+		} else {
+			session.connection->sendMessage(Message{MessageType::UNCHOKE, {}});
+		}
+	} catch(const std::exception&){
+		session.state->iAmChokingPeer.store(prevChoke, std::memory_order_release);
 	}
-	session.state->iAmChokingPeer.store(choke, std::memory_order_release);
 }
 
 // Applies choking selections on neighbors
@@ -170,6 +178,7 @@ static void updateChokingStates(SharedPeerState& state){
 }
 
 static void selectPreferredNeighbors(SharedPeerState& state){
+	thread_local std::mt19937 generator{std::random_device{}()};
 	std::lock_guard<std::mutex> lock(state.chokingMutex);
 	std::vector<std::pair<int, long>> candidates;
 	{
@@ -211,6 +220,7 @@ static void selectPreferredNeighbors(SharedPeerState& state){
 }
 
 static void selectOptimisticNeighbor(SharedPeerState& state){
+	thread_local std::mt19937 generator{std::random_device{}()};
 	std::lock_guard<std::mutex> lock(state.chokingMutex);
 	std::vector<int> candidates;
 	bool previousOptimisticStillEligible = false;
@@ -245,6 +255,39 @@ static void selectOptimisticNeighbor(SharedPeerState& state){
 	}
 }
 
+// Selects a random missing piece from this neighbor that is not already in requestedPieces.
+// Returns -1 if no piece can be requested.
+static int selectPieceToRequest(SharedPeerState& state, NeighborState& neighborState) {
+	thread_local std::mt19937 generator{std::random_device{}()};
+	if (!neighborState.bitfield) {
+		return -1;
+	}
+
+	std::vector<int> candidates = state.ownBitfield.missingFrom(*neighborState.bitfield);
+	if (candidates.empty()) {
+		return -1;
+	}
+
+	{
+		std::lock_guard<std::mutex> lock(state.requestedPiecesMutex);
+		candidates.erase(
+			std::remove_if(candidates.begin(),
+			               candidates.end(),
+			               [&](int pieceIdx) {
+				               return state.requestedPieces.find(pieceIdx) !=
+				                      state.requestedPieces.end();
+			               }),
+			candidates.end());
+	}
+
+	if (candidates.empty()) {
+		return -1;
+	}
+
+	std::uniform_int_distribution<std::size_t> dist(0, candidates.size() - 1);
+	return candidates[dist(generator)];
+}
+
 // Compares what pieces we lack against what this neighbor has and sends INTERESTED or NOT_INTERESTED
 // When forceSend is true, always sends the current answer, otherwise sends only when interest state changes
 static void syncInterestWithNeighbor(SharedPeerState& state,
@@ -269,6 +312,33 @@ static void syncInterestWithNeighbor(SharedPeerState& state,
 	}
 }
 
+// Sends a REQUEST for a newly chosen unrequested piece if we do not already have an
+// outstanding request on this neighbor connection.
+static void sendNextRequestIfPossible(SharedPeerState& state,
+                                      Connection& conn,
+                                      NeighborState& neighborState) {
+	if (neighborState.outstandingRequestPiece >= 0) {
+		return;
+	}
+	while (true) {
+		const int pieceIdx = selectPieceToRequest(state, neighborState);
+		if (pieceIdx < 0) {
+			return;
+		}
+		bool inserted = false;
+		{
+			std::lock_guard<std::mutex> lock(state.requestedPiecesMutex);
+			inserted = state.requestedPieces.insert(pieceIdx).second;
+		}
+		if (inserted) {
+			neighborState.outstandingRequestPiece = pieceIdx;
+			conn.sendMessage(
+				makeIndexMessage(MessageType::REQUEST, static_cast<std::uint32_t>(pieceIdx)));
+			return;
+		}
+	}
+}
+
 // Dispatches a single decoded protocol message from remoteId, updating neighbor state, writing to the peer log, and reacting to bitfield/piece availability
 static void handleIncomingMessage(SharedPeerState& state,
                                   Connection& conn,
@@ -280,6 +350,14 @@ static void handleIncomingMessage(SharedPeerState& state,
 			// Neighbor choked us, record in log and atomic state flag
 			state.logger.chokedBy(remoteId);
 			neighborState.peerChokingMe.store(true, std::memory_order_release);
+			if (neighborState.outstandingRequestPiece >= 0) {
+				const int pieceToClear = neighborState.outstandingRequestPiece;
+				{
+					std::lock_guard<std::mutex> lock(state.requestedPiecesMutex);
+					state.requestedPieces.erase(pieceToClear);
+				}
+				neighborState.outstandingRequestPiece = -1;
+			}
 			if (DEBUG_LOGS) {
 				std::cout << "[Peer " << remoteId << "] sent CHOKE\n";
 			}
@@ -289,6 +367,7 @@ static void handleIncomingMessage(SharedPeerState& state,
 			// Neighbor unchoked us, record in log and clear choking flag
 			state.logger.unchokedBy(remoteId);
 			neighborState.peerChokingMe.store(false, std::memory_order_release);
+			sendNextRequestIfPossible(state, conn, neighborState);
 			if (DEBUG_LOGS) {
 				std::cout << "[Peer " << remoteId << "] sent UNCHOKE\n";
 			}
@@ -298,6 +377,10 @@ static void handleIncomingMessage(SharedPeerState& state,
 			// Neighbor wants pieces we have, mark them as interested for choking decisions.
 			state.logger.receivedInterested(remoteId);
 			neighborState.peerInterestedInMe.store(true, std::memory_order_release);
+			if (MANUAL_UNCHOKE_FOR_TEST) {
+				neighborState.iAmChokingPeer.store(false, std::memory_order_release);
+				conn.sendMessage(Message{MessageType::UNCHOKE, {}});
+			}
 			if (DEBUG_LOGS) {
 				std::cout << "[Peer " << remoteId << "] sent INTERESTED\n";
 			}
@@ -321,6 +404,9 @@ static void handleIncomingMessage(SharedPeerState& state,
 			}
 			neighborState.bitfieldInitialized.store(true, std::memory_order_release);
 			syncInterestWithNeighbor(state, conn, neighborState, false);
+			if (!neighborState.peerChokingMe.load(std::memory_order_acquire)) {
+				sendNextRequestIfPossible(state, conn, neighborState);
+			}
 			if (DEBUG_LOGS) {
 				std::cout << "[Peer " << remoteId << "] sent HAVE piece " << pieceIdx << "\n";
 			}
@@ -347,19 +433,110 @@ static void handleIncomingMessage(SharedPeerState& state,
 		}
 
 		case MessageType::REQUEST: {
-			// Placeholder for piece upload handling
 			const std::uint32_t pieceIdx = readPieceIndex(msg);
+			if (neighborState.iAmChokingPeer.load(std::memory_order_acquire)) {
+				if (DEBUG_LOGS) {
+					std::cout << "[Peer " << remoteId << "] ignored REQUEST piece " << pieceIdx
+					          << " while choked\n";
+				}
+				break;
+			}
+
+			const std::vector<std::uint8_t> pieceData =
+				state.fileManager.readPiece(static_cast<int>(pieceIdx));
+			conn.sendMessage(makePieceMessage(pieceIdx, pieceData));
 			if (DEBUG_LOGS) {
-				std::cout << "[Peer " << remoteId << "] sent REQUEST piece " << pieceIdx << "\n";
+				std::cout << "[Peer " << remoteId << "] sent PIECE " << pieceIdx
+				          << " (" << pieceData.size() << " bytes)\n";
 			}
 			break;
 		}
 
 		case MessageType::PIECE: {
-			// Placeholder for piece download/storage handling
 			const std::uint32_t pieceIdx = readPieceIndex(msg);
+			const int pieceIndexSigned = static_cast<int>(pieceIdx);
+			if (state.ownBitfield.hasPiece(pieceIndexSigned)) {
+				if (neighborState.outstandingRequestPiece == pieceIndexSigned) {
+					neighborState.outstandingRequestPiece = -1;
+				}
+				if (!neighborState.peerChokingMe.load(std::memory_order_acquire)) {
+					sendNextRequestIfPossible(state, conn, neighborState);
+				}
+				break;
+			}
+			const std::vector<std::uint8_t> pieceData = readPieceData(msg);
+
+			// Write piece to disk.
+			state.fileManager.writePiece(pieceIndexSigned, pieceData);
+
+			// Record piece in our own bitfield.
+			state.ownBitfield.addPiece(pieceIndexSigned);
+
+			// Add piece byte count to neighbor's bytesReceivedInterval.
+			neighborState.bytesReceivedInterval.fetch_add(
+				static_cast<long>(pieceData.size()), std::memory_order_relaxed);
+
+			// Log downloadedPiece using ownedCount() for the piece count.
+			state.logger.downloadedPiece(
+				remoteId, pieceIndexSigned, static_cast<int>(state.ownBitfield.ownedCount()));
+
+			// Remove piece from requested set and clear outstanding request if matching.
+			{
+				std::lock_guard<std::mutex> lock(state.requestedPiecesMutex);
+				state.requestedPieces.erase(pieceIndexSigned);
+			}
+			if (neighborState.outstandingRequestPiece == pieceIndexSigned) {
+				neighborState.outstandingRequestPiece = -1;
+			}
+
+			// Copy neighbor list under its lock, release it, then send HAVE to everyone.
+			struct NeighborTarget {
+				Connection* connection;
+				NeighborState* state;
+				int socketFd;
+			};
+			std::vector<NeighborTarget> targets;
+			{
+				std::lock_guard<std::mutex> lock(state.neighborsMutex);
+				targets.reserve(state.neighbors.size());
+				for (const auto& session : state.neighbors) {
+					if (session && session->socketFd >= 0 && session->connection && session->state) {
+						targets.push_back(NeighborTarget{
+							session->connection.get(), session->state.get(), session->socketFd});
+					}
+				}
+			}
+
+			const Message haveMsg = makeIndexMessage(MessageType::HAVE, pieceIdx);
+			for (const auto& target : targets) {
+				try {
+					target.connection->sendMessage(haveMsg);
+				} catch (const std::exception&) {
+				}
+			}
+
+			// Re-check interest for every neighbor and send NOT_INTERESTED where needed.
+			for (const auto& target : targets) {
+				try {
+					syncInterestWithNeighbor(state, *target.connection, *target.state, false);
+				} catch (const std::exception&) {
+				}
+			}
+
+			// If ownBitfield is complete, log completeFile once.
+			if (state.ownBitfield.isComplete() &&
+			    !state.fileCompletionLogged.exchange(true, std::memory_order_acq_rel)) {
+				state.logger.completeFile();
+			}
+
+			// If still unchoked by this neighbor, send the next REQUEST.
+			if (!neighborState.peerChokingMe.load(std::memory_order_acquire)) {
+				sendNextRequestIfPossible(state, conn, neighborState);
+			}
+
 			if (DEBUG_LOGS) {
-				std::cout << "[Peer " << remoteId << "] sent PIECE " << pieceIdx << "\n";
+				std::cout << "[Peer " << remoteId << "] received PIECE " << pieceIdx
+				          << " (" << pieceData.size() << " bytes)\n";
 			}
 			break;
 		}
@@ -571,7 +748,7 @@ static void runOutgoingConnections(SharedPeerState& state,
 // Parses CLI arguments, loads configuration, initializes SharedPeerState,
 // starts listener/outgoing connection threads, and performs ordered socket shutdown and joins
 int main(int argc, char* argv[]) {
-	// Step 1: Validate CLI argument count, parse positive integer peerId, and ignore SIGPIPE.
+	// Validate CLI argument count, parse positive integer peerId, and ignore SIGPIPE
 	if (argc != 2) {
 		printUsage();
 		return 1;
