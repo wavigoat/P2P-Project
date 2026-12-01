@@ -24,7 +24,11 @@
 #include <utility>
 #include <vector>
 #include <unistd.h>
+#include <algorithm>
+#include <random>
 
+std::random_device rd;
+std::mt19937 generator(rd());
 // Toggles verbose console debug output across threads; disable for clean runs/demos.
 static constexpr bool DEBUG_LOGS = true;
 
@@ -60,6 +64,10 @@ struct SharedPeerState {
 
 	std::mutex threadsMutex;
 	std::vector<std::thread> workerThreads;
+
+	std::mutex chokingMutex;
+	std::unordered_set<int> preferredNeighbors;
+	int optimisticNeighbor = -1;
 
 	// Initializes all long-lived peer subsystems from parsed configuration values.
 	SharedPeerState(const CommonConfig& cfg,
@@ -124,6 +132,116 @@ static void joinAllWorkerThreads(SharedPeerState& state) {
 		if (nextThread.joinable()) {
 			nextThread.join();
 		}
+	}
+}
+
+// Checks if choke state is equal to parameter state and if not sends a message and changes neighbor's
+// choking status.
+static void setChokingState(PeerSession& session, bool choke){
+	if(session.state->iAmChokingPeer.load() == choke){
+		return;
+	}
+	if(choke){
+		session.connection->sendMessage(Message{MessageType::CHOKE, {}});
+	} else {
+		session.connection->sendMessage(Message{MessageType::UNCHOKE, {}});
+	}
+	session.state->iAmChokingPeer.store(choke, std::memory_order_release);
+}
+
+// Applies choking selections on neighbors
+static void updateChokingStates(SharedPeerState& state){
+	std::vector<PeerSession*> activeSessions;
+	{
+		std::lock_guard<std::mutex> lock(state.neighborsMutex);
+		for(const auto& session : state.neighbors){
+			if(session && session->socketFd >= 0){
+      				activeSessions.push_back(session.get());
+			}
+		}
+	}
+	for(PeerSession* session : activeSessions){
+		bool isPreferred = state.preferredNeighbors.count(session->peerId) > 0;
+		bool isOptimistic = state.optimisticNeighbor == session->peerId;
+		bool toUnchoke = isPreferred || isOptimistic;
+		setChokingState(*session, !toUnchoke);
+
+	}
+}
+
+static void selectPreferredNeighbors(SharedPeerState& state){
+	std::lock_guard<std::mutex> lock(state.chokingMutex);
+	std::vector<std::pair<int, long>> candidates;
+	{
+		std::lock_guard<std::mutex> neighborLock(state.neighborsMutex);
+		for(const auto& session : state.neighbors){
+			if(!session || session->socketFd < 0){
+				continue;
+			}
+			long bytesReceived = session->state->bytesReceivedInterval.exchange(0);
+			if(session->state->peerInterestedInMe.load()){
+				candidates.emplace_back(session->peerId, bytesReceived);
+				
+			}
+		}
+	}
+
+	std::shuffle(candidates.begin(), candidates.end(), generator);	
+	if(!state.ownBitfield.isComplete()){
+		std::stable_sort(candidates.begin(), 
+		   	candidates.end(), 
+		   	[](const auto& a, const auto& b){
+				return a.second > b.second;
+		   	}
+		);
+	}
+	auto previousPreferredNeighbors = state.preferredNeighbors;
+	state.preferredNeighbors.clear();
+
+	int neighborSelectionCount = std::min(state.config.numberOfPreferredNeighbors, 
+				       static_cast<int>(candidates.size()));
+	for(int i = 0; i < neighborSelectionCount; i++){
+		state.preferredNeighbors.insert(candidates[i].first);
+	}
+	if(previousPreferredNeighbors != state.preferredNeighbors){
+		std::vector<int> neighborIds(state.preferredNeighbors.begin(), state.preferredNeighbors.end());
+		state.logger.preferredNeighborsChanged(neighborIds);
+	}
+	updateChokingStates(state);
+}
+
+static void selectOptimisticNeighbor(SharedPeerState& state){
+	std::lock_guard<std::mutex> lock(state.chokingMutex);
+	std::vector<int> candidates;
+	bool previousOptimisticStillEligible = false;
+	
+	{
+		std::lock_guard<std::mutex> neighborLock(state.neighborsMutex);
+		for(const auto& session : state.neighbors){
+			if(!session || session->socketFd < 0){
+				continue;
+			}
+			if(session->state->peerInterestedInMe.load() && session->state->iAmChokingPeer.load()){
+				candidates.emplace_back(session->peerId);
+			}
+			if(session->peerId == state.optimisticNeighbor && session->state->peerInterestedInMe.load()){
+				previousOptimisticStillEligible = true;
+			}
+		}
+	}
+	int previousOptimisticNeighbor = state.optimisticNeighbor;
+	if(candidates.size() > 0){
+		std::uniform_int_distribution<std::size_t> dist(0, candidates.size() - 1);
+		int candidate = candidates[dist(generator)];
+		state.optimisticNeighbor = candidate;
+	} else if(!previousOptimisticStillEligible){
+		state.optimisticNeighbor = -1;
+	}
+	updateChokingStates(state);
+
+	if(previousOptimisticNeighbor != state.optimisticNeighbor &&
+		state.optimisticNeighbor != -1){
+		state.logger.optimisticUnchokedChanged(state.optimisticNeighbor);
 	}
 }
 
