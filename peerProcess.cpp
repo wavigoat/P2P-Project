@@ -874,6 +874,19 @@ int main(int argc, char* argv[]) {
 			}));
 	}
 
+	addWorkerThread(
+		*state, 
+		std::thread([&state]() {
+			runPreferredNeighborLoop(*state);
+		}));
+
+	addWorkerThread(
+		*state, 
+		std::thread([&state]() {
+			runOptimisticNeighborLoop(*state);
+		}));
+
+
 	// Temporary hold while testing handshake, bitfield exchange, and interest messages
 	std::this_thread::sleep_for(std::chrono::seconds(5));
 	{
