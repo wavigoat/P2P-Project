@@ -58,6 +58,9 @@ struct SharedPeerState {
 	Logger logger;
 	std::atomic<bool> shuttingDown{false};
 	std::atomic<bool> fileCompletionLogged{false};
+	std::atomic<bool> completionAnnounced{false};
+	// Serialize piece announcements and initial bitfields.
+	std::mutex pieceMutex;
 
 	std::mutex neighborsMutex;
 	std::vector<std::unique_ptr<PeerSession>> neighbors;
@@ -84,8 +87,28 @@ struct SharedPeerState {
 		: config(cfg),
 		  ownBitfield(cfg.numPieces, self.hasFile),
 		  fileManager(cfg, self, workingDir),
-		  logger(peerId) {}
+		  logger(peerId),
+		  completionAnnounced(self.hasFile) {}
 };
+
+// A previously observed complete peer remains complete after disconnecting.
+static bool allPeersComplete(SharedPeerState& state, std::size_t neighborCount) {
+	if (!state.completionAnnounced.load(std::memory_order_acquire)) {
+		return false;
+	}
+	std::lock_guard<std::mutex> lock(state.neighborsMutex);
+	if (state.neighbors.size() != neighborCount) {
+		return false;
+	}
+	for (const auto& session : state.neighbors) {
+		if (!session || !session->state || !session->state->bitfield ||
+		    !session->state->bitfieldInitialized.load(std::memory_order_acquire) ||
+		    !session->state->bitfield->isComplete()) {
+			return false;
+		}
+	}
+	return true;
+}
 
 // Prints expected command-line invocation when arguments are missing or invalid
 static void printUsage() {
@@ -487,6 +510,8 @@ static void handleIncomingMessage(SharedPeerState& state,
 		}
 
 		case MessageType::PIECE: {
+			// Finish announcing each piece before another can complete the file.
+			std::lock_guard<std::mutex> pieceLock(state.pieceMutex);
 			const std::uint32_t pieceIdx = readPieceIndex(msg);
 			const int pieceIndexSigned = static_cast<int>(pieceIdx);
 			if (state.ownBitfield.hasPiece(pieceIndexSigned)) {
@@ -561,6 +586,7 @@ static void handleIncomingMessage(SharedPeerState& state,
 			if (state.ownBitfield.isComplete() &&
 			    !state.fileCompletionLogged.exchange(true, std::memory_order_acq_rel)) {
 				state.logger.completeFile();
+				state.completionAnnounced.store(true, std::memory_order_release);
 			}
 
 			// If still unchoked by this neighbor, send the next REQUEST.
@@ -662,6 +688,11 @@ static void handlePeerConnection(SharedPeerState& state,
 		Connection* connPtr = session->connection.get();
 		NeighborState* neighborStatePtr = session->state.get();
 
+		// Send the initial bitfield before the session can receive HAVE messages.
+		// The lock prevents a piece update between the snapshot and registration.
+		std::unique_lock<std::mutex> pieceLock(state.pieceMutex);
+		connPtr->sendBitfield(state.ownBitfield);
+
 		// Atomically check shutdown/duplicate peer ID and register session
 		// Unlock before calling shutdown() so blocking socket calls never run under lock
 		{
@@ -687,15 +718,13 @@ static void handlePeerConnection(SharedPeerState& state,
 			registeredSession = session.get();
 			state.neighbors.push_back(std::move(session));
 		}
+		pieceLock.unlock();
 
 		if (incoming) {
 			state.logger.connectedFrom(negotiatedId);
 		} else {
 			state.logger.connectedTo(negotiatedId);
 		}
-
-		// Exchange initial bitfield right after handshake completes
-		connPtr->sendBitfield(state.ownBitfield);
 
 		// Enter blocking message receive loop for peer
 		runReceiveLoop(state, *connPtr, *neighborStatePtr, negotiatedId);
@@ -735,7 +764,6 @@ static void runAcceptLoop(SharedPeerState& state,
 			}));
 	}
 
-	close(listenerSocket);
 }
 
 // Connects out to each predecessor peer in order
@@ -887,8 +915,10 @@ int main(int argc, char* argv[]) {
 		}));
 
 
-	// Temporary hold while testing handshake, bitfield exchange, and interest messages
-	std::this_thread::sleep_for(std::chrono::seconds(5));
+	// Keep serving until the local file and every configured peer are complete.
+	while (!allPeersComplete(*state, peers.size() - 1)) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
 	{
 		std::lock_guard<std::mutex> lock(state->shutdownMutex);
 		state->shuttingDown.store(true, std::memory_order_release);
@@ -912,6 +942,9 @@ int main(int argc, char* argv[]) {
 
 	// Wait for all accept, outgoing-connect, and per-connection threads to finish
 	joinAllWorkerThreads(*state);
+	if (listenerSocket >= 0) {
+		close(listenerSocket);
+	}
 
 	// Close remaining open peer socket descriptors after all threads have exited
 	{
